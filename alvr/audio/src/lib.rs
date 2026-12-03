@@ -10,7 +10,7 @@ pub use crate::windows::*;
 use alvr_common::{
     ConnectionError, ToAny,
     anyhow::{self, Context, Result, bail},
-    info,
+    info, warn,
     parking_lot::Mutex,
 };
 use alvr_session::{AudioBufferingConfig, CustomAudioDeviceConfig, MicrophoneDevicesConfig};
@@ -567,8 +567,20 @@ pub fn play_audio_loop(
     let batch_frames_count = sample_rate as usize * config.batch_ms as usize / 1000;
 
     // Average buffer size in frames
-    let average_buffer_frames_count =
+    let mut average_buffer_frames_count =
         sample_rate as usize * config.average_buffering_ms as usize / 1000;
+
+    // An average buffering smaller than one batch makes the buffer oscillate forever: on overflow
+    // it is drained below one batch, the next playback batch underflows, the recovery refills,
+    // and the next jitter burst overflows again (audible dropouts, "Audio buffer overflow" /
+    // "Audio recovered" log spam). Keep at least one batch buffered.
+    if average_buffer_frames_count < batch_frames_count {
+        warn!(
+            "Audio average buffering ({}ms) is smaller than the batch size ({}ms). Using {}ms.",
+            config.average_buffering_ms, config.batch_ms, config.batch_ms
+        );
+        average_buffer_frames_count = batch_frames_count;
+    }
 
     let sample_buffer = Arc::new(Mutex::new(VecDeque::new()));
 
