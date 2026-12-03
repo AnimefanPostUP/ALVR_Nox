@@ -481,8 +481,19 @@ pub fn receive_samples_loop(
                 .collect::<Vec<_>>();
 
             // Render a cross-fade.
-            for f in 0..batch_frames_count {
-                let volume = f as f32 / batch_frames_count as f32;
+            // Note: after draining, only ~average_buffer_frames_count frames are left. If the
+            // average buffering is smaller than the batch size (e.g. 8ms vs 10ms), fading over a
+            // whole batch would index past the end of the buffer and panic, killing the audio
+            // thread. Limit the fade to the frames actually available.
+            let fade_frames_count = usize::min(
+                batch_frames_count,
+                usize::min(
+                    sample_buffer_ref.len() / channels_count,
+                    drained_samples.len() / channels_count,
+                ),
+            );
+            for f in 0..fade_frames_count {
+                let volume = f as f32 / fade_frames_count as f32;
                 for c in 0..channels_count {
                     let index = f * channels_count + c;
                     sample_buffer_ref[index] = sample_buffer_ref[index]
