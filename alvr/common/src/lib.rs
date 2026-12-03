@@ -65,10 +65,52 @@ pub enum ConnectionState {
     Disconnecting,
 }
 
-pub fn wait_rwlock<T>(condvar: &Condvar, guard: &mut RwLockWriteGuard<'_, T>) {
+/// One-shot notification that is never lost.
+///
+/// A bare `Condvar` paired with a private mutex (the previous `wait_rwlock` design) loses any
+/// notification sent between releasing the RwLock and parking on the condvar. During connection
+/// setup all worker threads are blocked on the RwLock and wake up exactly in that window; if the
+/// socket is already dead they notify immediately and the waiting pipeline would hang forever,
+/// leaving the connection stuck in the `Streaming` state and preventing any reconnection.
+#[derive(Default)]
+pub struct OneshotNotifier {
+    triggered: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl OneshotNotifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify(&self) {
+        *self.triggered.lock() = true;
+        self.condvar.notify_all();
+    }
+
+    /// Release the write lock, wait until `notify()` has been called (now or at any point in the
+    /// past), then re-acquire the write lock.
+    pub fn wait_rwlock<T>(&self, guard: &mut RwLockWriteGuard<'_, T>) {
+        RwLockWriteGuard::unlocked(guard, || {
+            let mut triggered = self.triggered.lock();
+            while !*triggered {
+                self.condvar.wait(&mut triggered);
+            }
+        });
+    }
+}
+
+/// Release the write lock and wait for a notification on `condvar` or until `timeout` elapses,
+/// then re-acquire the write lock. Notifications can be missed, so callers must re-check their
+/// condition in a loop; the timeout bounds the delay caused by a missed notification.
+pub fn wait_rwlock_for<T>(
+    condvar: &Condvar,
+    guard: &mut RwLockWriteGuard<'_, T>,
+    timeout: std::time::Duration,
+) {
     let staging_mutex = Mutex::<()>::new(());
     let mut inner_guard = staging_mutex.lock();
     RwLockWriteGuard::unlocked(guard, move || {
-        condvar.wait(&mut inner_guard);
+        condvar.wait_for(&mut inner_guard, timeout);
     });
 }

@@ -150,10 +150,14 @@ impl ClientCoreContext {
         *self.lifecycle_state.write() = LifecycleState::Idle;
 
         // We want to shutdown streaming when pausing.
-        if *connection_state_lock != ConnectionState::Disconnected {
-            alvr_common::wait_rwlock(
+        // Note: loop with a timeout because the notification can be sent between releasing the
+        // lock and parking on the condvar. A single untimed wait would then block the caller
+        // (the XR event thread) forever, e.g. after tracking loss / headset going idle.
+        while *connection_state_lock != ConnectionState::Disconnected {
+            alvr_common::wait_rwlock_for(
                 &self.connection_context.disconnected_notif,
                 &mut connection_state_lock,
+                Duration::from_millis(100),
             );
         }
     }

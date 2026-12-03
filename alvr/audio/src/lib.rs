@@ -51,6 +51,22 @@ fn device_from_custom_config(
     })
 }
 
+/// Names of all output (playback) devices, in the same order used by `CustomAudioDeviceConfig::Index`
+pub fn output_device_names() -> Result<Vec<String>> {
+    Ok(cpal::default_host()
+        .output_devices()?
+        .filter_map(|d| d.name().ok())
+        .collect())
+}
+
+/// Names of all input (recording) devices, in the same order used by `CustomAudioDeviceConfig::Index`
+pub fn input_device_names() -> Result<Vec<String>> {
+    Ok(cpal::default_host()
+        .input_devices()?
+        .filter_map(|d| d.name().ok())
+        .collect())
+}
+
 pub fn new_output(config: Option<&CustomAudioDeviceConfig>) -> Result<Device> {
     let host = cpal::default_host();
 

@@ -9,12 +9,17 @@ use std::{
     collections::HashMap,
     io::Write,
     mem::{self, MaybeUninit},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::Arc,
     time::Duration,
 };
 
 pub const SHARD_PREFIX_SIZE: usize = SHARD_COMMON_PREFIX_SIZE + mem::size_of::<u32>(); // shard size
+
+// Maximum time the (shared) receive loop waits for a slow stream consumer to free a buffer. After
+// that the packet is discarded. Waiting longer would stall every other stream on this socket,
+// including the control stream, which would then trigger a keepalive timeout and a disconnection.
+const MAX_USED_BUFFER_WAIT: Duration = Duration::from_millis(100);
 
 pub fn bind(timeout: Duration, port: u16) -> Result<TcpListener> {
     let socket: Socket = TcpListener::bind((LOCAL_IP, port))?.into();
@@ -93,7 +98,16 @@ impl MultiplexedSocketWriter for MultiplexedTcpWriter {
                 shard[SHARD_COMMON_PREFIX_SIZE..SHARD_PREFIX_SIZE]
                     .copy_from_slice(&shard_size.to_le_bytes());
 
-                self.inner.lock().as_ref().write_all(shard)?;
+                let socket = self.inner.lock();
+                if let Err(e) = socket.as_ref().write_all(shard) {
+                    // A partially written shard corrupts the stream framing and a timed out write
+                    // means the peer is gone. Shut the socket down so that all other threads
+                    // (receive loop, other senders) observe the failure immediately instead of
+                    // blocking until the OS gives up on the connection.
+                    socket.shutdown(Shutdown::Both).ok();
+
+                    return Err(e.into());
+                }
 
                 Ok(())
             },
@@ -190,33 +204,41 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                     .is_some_and(|packet| packet.packet_index == packet_index);
 
                 if is_new_packet {
-                    if shard_index != 0 {
-                        con_bail!("Shard {shard_index} of unknown packet for stream {stream_id}");
-                    }
+                    // TCP is ordered and reliable: a non-first shard of an unknown packet can only
+                    // belong to a packet whose first shard was discarded. Discard it too.
+                    let maybe_buffer = if shard_index != 0 || !queues.is_consumer_alive() {
+                        None
+                    } else {
+                        // If the consumer is too slow, drop the packet (the receiver detects the
+                        // gap in packet indices) instead of stalling all streams.
+                        queues
+                            .used_buffer_receiver
+                            .recv_timeout(self.used_buffers_poll_timeout)
+                            .ok()
+                    };
 
-                    let mut buffer = queues
-                        .used_buffer_receiver
-                        .recv_timeout(self.used_buffers_poll_timeout)
-                        .handle_try_again()?;
+                    if let Some(mut buffer) = maybe_buffer {
+                        // The first shard prefix will dictate the actual number of shards of the
+                        // packet. The reserved capacity is an upper bound: we don't know yet the
+                        // exact size, the last shard could be smaller than max_shard_data_size
+                        let shards_count = shard_recv_state_mut.prefix.shards_count;
+                        buffer.clear();
+                        buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * shards_count);
 
-                    // The first shard prefix will dictate the actual number of shards of the
-                    // packet. The reserved capacity is an upper bound: we don't know yet the exact
-                    // size, the last shard could be smaller than max_shard_data_size
-                    let shards_count = shard_recv_state_mut.prefix.shards_count;
-                    buffer.clear();
-                    buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * shards_count);
-
-                    if let Some(stale_packet) = self.in_progress_packets.insert(
-                        stream_id,
-                        InProgressPacket {
-                            packet_index,
-                            buffer,
-                            buffer_size: 0,
-                            shards_count,
-                            received_shards_count: 0,
-                        },
-                    ) {
-                        queues.used_buffer_sender.send(stale_packet.buffer).ok();
+                        if let Some(stale_packet) = self.in_progress_packets.insert(
+                            stream_id,
+                            InProgressPacket {
+                                packet_index,
+                                buffer,
+                                buffer_size: 0,
+                                shards_count,
+                                received_shards_count: 0,
+                            },
+                        ) {
+                            queues.used_buffer_sender.send(stale_packet.buffer).ok();
+                        }
+                    } else {
+                        shard_recv_state_mut.should_discard = true;
                     }
                 }
             } else {
@@ -319,6 +341,12 @@ pub fn split_multiplexed(
     let socket = Arc::new(Socket::from(socket));
     crate::configure_socket(&socket, config)?;
 
+    // Without a write timeout, a send to a peer that silently disappeared (headset lost tracking,
+    // went to sleep, left WiFi) blocks as soon as the send buffer is full, until the OS TCP
+    // retransmission timeout expires (tens of seconds or more). The blocked threads then cannot
+    // be joined, the connection stays in the Disconnecting state and the client cannot reconnect.
+    socket.set_write_timeout(Some(config.timeout))?;
+
     let writer = MultiplexedTcpWriter {
         inner: Mutex::new(Arc::clone(&socket)),
         max_packet_size: config.max_packet_size,
@@ -330,7 +358,7 @@ pub fn split_multiplexed(
         shard_recv_state: None,
         in_progress_packets: HashMap::new(),
         discarded_shards_sink: vec![],
-        used_buffers_poll_timeout: config.timeout,
+        used_buffers_poll_timeout: Duration::min(config.timeout, MAX_USED_BUFFER_WAIT),
     };
 
     Ok((writer, reader))

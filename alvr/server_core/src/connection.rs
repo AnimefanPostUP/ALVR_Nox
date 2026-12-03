@@ -10,11 +10,12 @@ use crate::{
 use alvr_adb::{WiredConnection, WiredConnectionStatus};
 use alvr_common::{
     AlvrFoveatedEncodingParams, AnyhowToCon, BUTTON_INFO, CONTROLLER_PROFILE_INFO, ConResult,
-    ConnectionError, ConnectionState, LifecycleState, QUEST_CONTROLLER_PROFILE_PATH, con_bail,
+    ConnectionError, ConnectionState, LifecycleState, OneshotNotifier, QUEST_CONTROLLER_PROFILE_PATH,
+    con_bail,
     dbg_connection, debug, error,
     glam::{UVec2, Vec2},
     info,
-    parking_lot::{Condvar, Mutex, RwLock},
+    parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
     warn,
 };
@@ -811,28 +812,39 @@ fn connection_pipeline(
     #[cfg(target_os = "windows")]
     let game_audio_sample_rate =
         if let Switch::Enabled(game_audio_config) = &initial_settings.audio.game_audio {
-            let game_audio_device =
-                alvr_audio::new_output(game_audio_config.device.as_ref()).to_con()?;
+            // Audio devices can temporarily disappear or change (SteamVR switches the default
+            // device on connect/disconnect, VoiceMeeter restarts its engine, ...). This must not
+            // make the whole connection fail: the game audio thread keeps retrying the device.
+            match alvr_audio::new_output(game_audio_config.device.as_ref()) {
+                Ok(game_audio_device) => {
+                    if let Switch::Enabled(microphone_config) = &initial_settings.audio.microphone
+                        && matches!(
+                            microphone_config.devices,
+                            alvr_session::MicrophoneDevicesConfig::VAC
+                                | alvr_session::MicrophoneDevicesConfig::VBCable
+                        )
+                        && let Ok((sink, _)) = alvr_audio::new_virtual_microphone_pair(
+                            microphone_config.devices.clone(),
+                        )
+                    {
+                        // VoiceMeeter and Custom devices may have arbitrary internal routing.
+                        // Therefore, we cannot detect the loopback issue without knowing the
+                        // routing.
+                        if alvr_audio::is_same_device(&game_audio_device, &sink) {
+                            con_bail!("Game audio and microphone cannot point to the same device!");
+                        }
+                    }
 
-            if let Switch::Enabled(microphone_config) = &initial_settings.audio.microphone
-                && matches!(
-                    microphone_config.devices,
-                    alvr_session::MicrophoneDevicesConfig::VAC
-                        | alvr_session::MicrophoneDevicesConfig::VBCable
-                )
-            {
-                let (sink, _) =
-                    alvr_audio::new_virtual_microphone_pair(microphone_config.devices.clone())
-                        .to_con()?;
-
-                // VoiceMeeter and Custom devices may have arbitrary internal routing.
-                // Therefore, we cannot detect the loopback issue without knowing the routing.
-                if alvr_audio::is_same_device(&game_audio_device, &sink) {
-                    con_bail!("Game audio and microphone cannot point to the same device!");
+                    alvr_audio::input_sample_rate(&game_audio_device).unwrap_or_else(|e| {
+                        warn!("Cannot query game audio sample rate, using 48000Hz: {e:?}");
+                        48000
+                    })
+                }
+                Err(e) => {
+                    warn!("Game audio device not available, using 48000Hz: {e:?}");
+                    48000
                 }
             }
-
-            alvr_audio::input_sample_rate(&game_audio_device).to_con()?
         } else {
             0
         };
@@ -889,7 +901,7 @@ fn connection_pipeline(
 
     dbg_connection!("connection_pipeline: Handshake successful, spawning threads");
 
-    let disconnect_notif = Arc::new(Condvar::new());
+    let disconnect_notif = Arc::new(OneshotNotifier::new());
 
     *ctx.statistics_manager.write() = Some(StatisticsManager::new(
         initial_settings.connection.statistics_history_size,
@@ -980,6 +992,8 @@ fn connection_pipeline(
                             })
                             .ok();
                     } else {
+                        // Avoid a busy loop while the device is (temporarily) not resolvable
+                        thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                         continue;
                     };
 
@@ -994,6 +1008,7 @@ fn connection_pipeline(
                         config.mute_when_streaming,
                     ) {
                         error!("Audio record error: {e:?}");
+                        thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                     }
 
                     #[cfg(windows)]
@@ -1024,36 +1039,64 @@ fn connection_pipeline(
     let microphone_thread = if let Switch::Enabled(config) =
         initial_settings.audio.microphone.clone()
     {
-        #[allow(unused_variables)]
-        let (sink, source) = alvr_audio::new_virtual_microphone_pair(config.devices).to_con()?;
-
         #[cfg(windows)]
-        if let Ok(id) = alvr_audio::get_windows_device_id(&source) {
-            ctx.events_sender
-                .send(ServerCoreEvent::SetOpenvrProperty {
-                    device_id: *alvr_common::HEAD_ID,
-                    prop: alvr_session::OpenvrProperty {
-                        key: alvr_session::OpenvrPropKey::AudioDefaultRecordingDeviceIdString,
-                        value: id,
-                    },
-                })
-                .ok();
-        }
-
+        let ctx = Arc::clone(&ctx);
         let client_hostname = client_hostname.clone();
 
+        // Note: a missing virtual microphone device must not make the connection fail, and the
+        // microphone stream receiver must stay alive for the whole connection (it is consumed
+        // here and only dropped when streaming stops). The device is retried until available.
         thread::spawn(move || {
-            alvr_common::show_err(alvr_audio::play_audio_loop(
+            #[cfg(windows)]
+            let mut recording_device_published = false;
+
+            while is_streaming(&client_hostname) {
+                #[allow(unused_variables)]
+                let (sink, source) =
+                    match alvr_audio::new_virtual_microphone_pair(config.devices.clone()) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            warn!("Microphone device not available: {e:?}");
+                            // Drain packets so they don't pile up while waiting for the device
+                            let deadline = Instant::now() + RETRY_CONNECT_MIN_INTERVAL;
+                            while Instant::now() < deadline && is_streaming(&client_hostname) {
+                                microphone_receiver.recv(STREAMING_RECV_TIMEOUT).ok();
+                            }
+                            continue;
+                        }
+                    };
+
+                #[cfg(windows)]
+                if !recording_device_published
+                    && let Ok(id) = alvr_audio::get_windows_device_id(&source)
                 {
-                    let client_hostname = client_hostname.clone();
-                    move || is_streaming(&client_hostname)
-                },
-                &sink,
-                1,
-                streaming_caps.microphone_sample_rate,
-                config.buffering,
-                &mut microphone_receiver,
-            ));
+                    ctx.events_sender
+                        .send(ServerCoreEvent::SetOpenvrProperty {
+                            device_id: *alvr_common::HEAD_ID,
+                            prop: alvr_session::OpenvrProperty {
+                                key: alvr_session::OpenvrPropKey::AudioDefaultRecordingDeviceIdString,
+                                value: id,
+                            },
+                        })
+                        .ok();
+                    recording_device_published = true;
+                }
+
+                if let Err(e) = alvr_audio::play_audio_loop(
+                    {
+                        let client_hostname = client_hostname.clone();
+                        move || is_streaming(&client_hostname)
+                    },
+                    &sink,
+                    1,
+                    streaming_caps.microphone_sample_rate,
+                    config.buffering.clone(),
+                    &mut microphone_receiver,
+                ) {
+                    warn!("Microphone playback error: {e:?}");
+                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                }
+            }
         })
     } else {
         thread::spawn(|| ())
@@ -1214,7 +1257,7 @@ fn connection_pipeline(
                 {
                     info!("Client disconnected. Cause: {e:?}");
 
-                    disconnect_notif.notify_one();
+                    disconnect_notif.notify();
 
                     return;
                 }
@@ -1398,7 +1441,7 @@ fn connection_pipeline(
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
             }
 
-            disconnect_notif.notify_one()
+            disconnect_notif.notify()
         }
     });
 
@@ -1416,7 +1459,7 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("Client disconnected. Cause: {e}");
 
-                        disconnect_notif.notify_one();
+                        disconnect_notif.notify();
 
                         return;
                     }
@@ -1452,7 +1495,7 @@ fn connection_pipeline(
                 thread::sleep(STREAMING_RECV_TIMEOUT);
             }
 
-            disconnect_notif.notify_one()
+            disconnect_notif.notify()
         }
     });
 
@@ -1496,7 +1539,7 @@ fn connection_pipeline(
         .ok();
 
     dbg_connection!("connection_pipeline: Threads initialized; unlocking streams");
-    alvr_common::wait_rwlock(&disconnect_notif, &mut session_manager_lock);
+    disconnect_notif.wait_rwlock(&mut session_manager_lock);
     dbg_connection!("connection_pipeline: Begin connection shutdown");
 
     // This requests shutdown from threads

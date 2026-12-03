@@ -33,7 +33,7 @@ use std::{
     mem,
     net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     ops::{Deref, DerefMut},
-    sync::{Arc, mpsc},
+    sync::{Arc, Weak, mpsc},
     time::{Duration, Instant},
 };
 
@@ -205,6 +205,15 @@ struct StreamRecvQueues {
     used_buffer_sender: mpsc::Sender<Vec<u8>>,
     used_buffer_receiver: mpsc::Receiver<Vec<u8>>,
     packet_queue: mpsc::Sender<ReconstructedPacket>,
+    // Becomes dangling when the StreamReceiver is dropped. Used to discard packets of streams
+    // that nobody consumes anymore instead of stalling the whole (shared) socket.
+    consumer_alive: Weak<()>,
+}
+
+impl StreamRecvQueues {
+    fn is_consumer_alive(&self) -> bool {
+        self.consumer_alive.strong_count() > 0
+    }
 }
 
 trait MultiplexedSocketReader {
@@ -333,6 +342,7 @@ pub struct StreamReceiver<H> {
     packet_receiver: mpsc::Receiver<ReconstructedPacket>,
     used_buffer_queue: mpsc::Sender<Vec<u8>>,
     last_packet_index: Option<u32>,
+    _alive_token: Arc<()>,
     _phantom: PhantomData<H>,
 }
 
@@ -641,12 +651,15 @@ impl SocketConnection {
             used_buffer_sender.send(vec![]).ok();
         }
 
+        let alive_token = Arc::new(());
+
         poller.queues.insert(
             stream_id,
             StreamRecvQueues {
                 used_buffer_sender: used_buffer_sender.clone(),
                 used_buffer_receiver,
                 packet_queue: packet_sender,
+                consumer_alive: Arc::downgrade(&alive_token),
             },
         );
 
@@ -655,6 +668,7 @@ impl SocketConnection {
             packet_receiver,
             used_buffer_queue: used_buffer_sender,
             last_packet_index: None,
+            _alive_token: alive_token,
             _phantom: PhantomData,
         }
     }

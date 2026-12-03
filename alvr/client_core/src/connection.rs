@@ -9,9 +9,10 @@ use crate::{
 };
 use alvr_common::{
     ALVR_VERSION, AnyhowToCon, ConResult, ConnectionError, ConnectionState, LifecycleState,
+    OneshotNotifier,
     dbg_connection, debug, error, info,
     parking_lot::{Condvar, Mutex, RwLock},
-    wait_rwlock, warn,
+    warn,
 };
 use alvr_packets::{
     AUDIO, CONTROL, ClientConnectionResult, ClientControlPacket, ClientStatistics,
@@ -154,7 +155,7 @@ fn connection_pipeline(
     };
 
     let mut connection_state_lock = ctx.state.write();
-    let disconnect_notif = Arc::new(Condvar::new());
+    let disconnect_notif = Arc::new(OneshotNotifier::new());
 
     *connection_state_lock = ConnectionState::Connecting;
 
@@ -464,7 +465,7 @@ fn connection_pipeline(
                 }
             }
 
-            disconnect_notif.notify_one();
+            disconnect_notif.notify();
         }
     });
 
@@ -493,7 +494,8 @@ fn connection_pipeline(
                     Ok(ServerControlPacket::Restarting) => {
                         info!("{SERVER_RESTART_MESSAGE}");
                         set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
-                        disconnect_notif.notify_one();
+                        disconnect_notif.notify();
+                        break;
                     }
                     Ok(ServerControlPacket::RealTimeConfig(config)) => {
                         event_queue
@@ -511,7 +513,8 @@ fn connection_pipeline(
                         if Instant::now() > disconnection_deadline {
                             info!("{CONNECTION_TIMEOUT_MESSAGE}");
                             set_hud_message(&event_queue, CONNECTION_TIMEOUT_MESSAGE);
-                            disconnect_notif.notify_one();
+                            disconnect_notif.notify();
+                            break;
                         } else {
                             continue;
                         }
@@ -519,7 +522,8 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("{SERVER_DISCONNECTED_MESSAGE} Cause: {e}");
                         set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-                        disconnect_notif.notify_one();
+                        disconnect_notif.notify();
+                        break;
                     }
                 }
 
@@ -543,7 +547,7 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("Disconnected from server. Cause: {e}");
                         set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-                        disconnect_notif.notify_one();
+                        disconnect_notif.notify();
 
                         return;
                     }
@@ -582,7 +586,7 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: Unlock streams");
 
     // Unlock CONNECTION_STATE and block thread
-    wait_rwlock(&disconnect_notif, &mut connection_state_lock);
+    disconnect_notif.wait_rwlock(&mut connection_state_lock);
 
     *connection_state_lock = ConnectionState::Disconnecting;
 
